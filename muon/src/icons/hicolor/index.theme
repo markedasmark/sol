@@ -1,0 +1,11 @@
+[Icon Theme]
+Name=hicolor
+Comment=Muon symbolic icons
+Directories=scalable/actions
+
+[scalable/actions]
+Size=16
+Type=Scalable
+MinSize=8
+MaxSize=64
+Context=Actions
