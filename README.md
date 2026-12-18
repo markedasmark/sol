@@ -14,11 +14,12 @@ The current build contains Muon; Tau and Boson are planned components, not worki
 
 Install Rust/Cargo, GTK4, gtk4-layer-shell, and Niri. Runtime integrations use `wpctl`, `notify-send`, and `wiremix`.
 
-From the Sol project root:
+From the Sol project root, run:
 
 ```sh
-./build.sh
-./muon/target/release/muon
+cd muon
+RUSTFLAGS="-C target-feature=-crt-static" cargo build --release
+./target/release/muon
 ```
 
 The binary links to system GTK and other shared libraries, which must be installed when running it. Muon reads palette colors from `~/.config/mrk3/colors.css`.
