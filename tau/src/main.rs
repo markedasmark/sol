@@ -1,0 +1,569 @@
+
+use gtk::{gdk, gio, glib, prelude::*};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    fs,
+    path::Path,
+    rc::Rc,
+};
+
+const TOP_H: i32 = 32;
+const LEFT_RAIL_WIDTH: i32 = 42;
+const PANEL_WIDTH_PERCENT: f64 = 0.20;
+
+const DEFAULT_COLORS: &str = "@define-color window_bg_color #131314;\n\
+@define-color window_fg_color #e4e2e3;\n\
+@define-color accent_color #b9c8db;\n\
+@define-color secondary_color #f9e2af;\n\
+@define-color tertiary_color #bbe8c1;";
+
+#[derive(Clone)]
+struct AppEntry {
+    name: String,
+    desktop: gio_unix::DesktopAppInfo,
+}
+
+fn colors_css() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    fs::read_to_string(format!("{home}/.config/sol/colors.css"))
+        .unwrap_or_default()
+}
+
+fn screen_geometry() -> Option<(i32, i32)> {
+    let display = gdk::Display::default()?;
+    let monitor = display
+        .monitors()
+        .item(0)?
+        .downcast::<gdk::Monitor>()
+        .ok()?;
+
+    let geometry = monitor.geometry();
+    Some((geometry.width(), geometry.height()))
+}
+
+fn style(user_colors: &str, provider: &gtk::CssProvider) {
+    let mut css = String::new();
+
+    for definition in DEFAULT_COLORS.lines() {
+        let Some(name) = definition.split_whitespace().nth(1) else {
+            continue;
+        };
+
+        if !user_colors.lines().any(|line| {
+            line.trim_start()
+                .starts_with(&format!("@define-color {name} "))
+        }) {
+            css.push_str(definition);
+            css.push('\n');
+        }
+    }
+
+    css.push_str(user_colors);
+
+    css.push_str(
+        r#"
+* {
+    transition: all 0.3s cubic-bezier(0.43, -0.03, 0, 1.2);
+    border-radius: 0;
+    font-family: 'GoMono Nerd Font Propo', monospace;
+    color: @window_fg_color;
+    min-height: 0;
+}
+
+window,
+.tau-overlay {
+    background: transparent;
+}
+
+.tau-panel {
+    background-color: @window_bg_color;
+    border: none;
+    box-shadow: none;
+}
+
+.tau-search-row {
+    margin: 5px;
+    padding: 5px 8px;
+    background-color: @window_bg_color;
+    border: 1px solid transparent;
+}
+
+.tau-search-row:focus-within {
+    margin-left: 8px;
+    border-left: 1px solid @tertiary_color;
+    box-shadow: inset 14px 2px 13px -20px alpha(@tertiary_color, 0.7);
+}
+
+.tau-search-icon {
+    color: @window_fg_color;
+    margin-right: 2px;
+}
+
+#input {
+    margin: 0;
+    padding: 5px 4px;
+    color: @window_fg_color;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    font-size: 17px;
+    outline: none;
+}
+
+#input:focus {
+    outline: none;
+    box-shadow: none;
+}
+
+.tau-list {
+    background: transparent;
+    padding: 0 5px 5px 5px;
+}
+
+#entry {
+    margin-left: 0;
+    padding: 5px 8px 5px 12px;
+    background: transparent;
+    border: none;
+    outline: none;
+}
+
+#entry:selected {
+    margin-left: 8px;
+    background-color: transparent;
+    box-shadow: inset 14px 2px 13px -20px alpha(@tertiary_color, 0.7);
+    border-left: 1px solid @tertiary_color;
+    outline: none;
+}
+
+#entry:hover {
+    background-color: alpha(@tertiary_color, 0.08);
+    box-shadow: inset 14px 2px 13px -20px alpha(@tertiary_color, 0.7);
+}
+
+.tau-app-icon {
+    margin-right: 8px;
+}
+
+.tau-app-name {
+    font-size: 15px;
+}
+
+scrolledwindow,
+viewport {
+    background: transparent;
+    border: none;
+}
+"#,
+    );
+
+    provider.load_from_data(&css);
+}
+
+fn load_apps() -> Vec<AppEntry> {
+    let mut apps = Vec::new();
+    let mut seen_files = HashSet::new();
+
+    let mut directories = vec![
+        "/usr/share/applications".to_string(),
+        "/usr/local/share/applications".to_string(),
+    ];
+
+    if let Ok(home) = std::env::var("HOME") {
+        directories.push(format!("{home}/.local/share/applications"));
+    }
+
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+
+            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+                continue;
+            }
+
+            let Some(path_string) = path.to_str() else {
+                continue;
+            };
+
+            if !seen_files.insert(path_string.to_string()) {
+                continue;
+            }
+
+            let Ok(contents) = fs::read_to_string(&path) else {
+                continue;
+            };
+
+            let mut in_desktop_entry = false;
+            let mut hidden = false;
+
+            for line in contents.lines() {
+                if line.starts_with('[') {
+                    in_desktop_entry = line.trim() == "[Desktop Entry]";
+                    continue;
+                }
+
+                if in_desktop_entry
+                    && (line.trim() == "Hidden=true"
+                        || line.trim() == "NoDisplay=true")
+                {
+                    hidden = true;
+                    break;
+                }
+            }
+
+            if hidden {
+                continue;
+            }
+
+            let Some(desktop) =
+                gio_unix::DesktopAppInfo::from_filename(Path::new(path_string))
+            else {
+                continue;
+            };
+
+            if !desktop.should_show() {
+                continue;
+            }
+
+            let name = desktop.name().to_string();
+
+            if !name.is_empty() {
+                apps.push(AppEntry { name, desktop });
+            }
+        }
+    }
+
+    apps.sort_by(|a, b| {
+        a.name.to_lowercase().cmp(&b.name.to_lowercase())
+    });
+
+    apps
+}
+
+fn clear_list(list: &gtk::ListBox) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+}
+
+fn populate_list(
+    list: &gtk::ListBox,
+    apps: &[AppEntry],
+    filtered_apps: &RefCell<Vec<gio_unix::DesktopAppInfo>>,
+    query: &str,
+) {
+    clear_list(list);
+
+    let query = query.trim().to_lowercase();
+
+    let matches: Vec<&AppEntry> = apps
+        .iter()
+        .filter(|app| app.name.to_lowercase().contains(&query))
+        .collect();
+
+    *filtered_apps.borrow_mut() = matches
+        .iter()
+        .map(|app| app.desktop.clone())
+        .collect();
+
+    for app in matches {
+        let row = gtk::ListBoxRow::new();
+        row.set_widget_name("entry");
+
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content.set_valign(gtk::Align::Center);
+
+        let image = if let Some(icon) = app.desktop.icon() {
+            gtk::Image::from_gicon(&icon)
+        } else {
+            gtk::Image::from_icon_name("application-x-executable-symbolic")
+        };
+
+        image.set_pixel_size(16);
+        image.add_css_class("tau-app-icon");
+        content.append(&image);
+
+        let label = gtk::Label::new(Some(&app.name));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.add_css_class("tau-app-name");
+        content.append(&label);
+
+        row.set_child(Some(&content));
+        list.append(&row);
+    }
+
+    if let Some(first) = list.row_at_index(0) {
+        list.select_row(Some(&first));
+    }
+}
+
+fn launch_selected(
+    list: &gtk::ListBox,
+    filtered_apps: &RefCell<Vec<gio_unix::DesktopAppInfo>>,
+) -> bool {
+    let Some(row) = list.selected_row() else {
+        return false;
+    };
+
+    let index = row.index() as usize;
+    let apps = filtered_apps.borrow();
+
+    let Some(desktop) = apps.get(index) else {
+        return false;
+    };
+
+    desktop
+        .launch(&[], None::<&gio::AppLaunchContext>)
+        .is_ok()
+}
+
+fn configure_layer(
+    window: &gtk::ApplicationWindow,
+    panel_width: i32,
+) {
+    window.set_title(Some("tau"));
+    window.set_decorated(false);
+    window.set_resizable(false);
+
+    window.init_layer_shell();
+    window.set_layer(Layer::Top);
+    window.set_keyboard_mode(KeyboardMode::Exclusive);
+
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Bottom, true);
+    window.set_anchor(Edge::Left, true);
+    window.set_anchor(Edge::Right, false);
+
+    // Keep Tau below Muon's bar and to the right of its left rail.
+    window.set_margin(Edge::Top, TOP_H);
+    window.set_margin(Edge::Left, LEFT_RAIL_WIDTH);
+
+    window.set_size_request(panel_width, -1);
+    window.set_exclusive_zone(-1);
+}
+
+fn main() {
+    let application = gtk::Application::new(
+        Some("org.sol.tau"),
+        gio::ApplicationFlags::NON_UNIQUE,
+    );
+
+    application.connect_activate(build);
+    application.run();
+}
+
+fn build(application: &gtk::Application) {
+    if let Some(display) = gdk::Display::default() {
+        let icon_theme = gtk::IconTheme::for_display(&display);
+        icon_theme.add_search_path("/sol/tau/src/icons");
+    }
+
+    let css_provider = gtk::CssProvider::new();
+    let mut loaded_colors = colors_css();
+
+    style(&loaded_colors, &css_provider);
+
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    let (screen_width, screen_height) =
+        screen_geometry().unwrap_or((1280, 720));
+
+    let panel_width =
+        ((screen_width as f64) * PANEL_WIDTH_PERCENT).round() as i32;
+
+    let window = gtk::ApplicationWindow::new(application);
+    configure_layer(&window, panel_width);
+
+    window.set_default_size(
+        panel_width,
+        screen_height - TOP_H,
+    );
+
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    panel.add_css_class("tau-panel");
+    panel.set_size_request(panel_width, -1);
+    panel.set_vexpand(true);
+
+    let search_row = gtk::Box::new(
+        gtk::Orientation::Horizontal,
+        6,
+    );
+
+    search_row.add_css_class("tau-search-row");
+
+    let input = gtk::SearchEntry::new();
+    input.set_widget_name("input");
+    input.set_placeholder_text(Some("Search applications"));
+    input.set_hexpand(true);
+    search_row.append(&input);
+
+    panel.append(&search_row);
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(
+        gtk::PolicyType::Never,
+        gtk::PolicyType::Automatic,
+    );
+    scroller.set_vexpand(true);
+
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::Single);
+    list.add_css_class("tau-list");
+
+    scroller.set_child(Some(&list));
+    panel.append(&scroller);
+
+    let revealer = gtk::Revealer::new();
+    revealer.set_transition_type(
+        gtk::RevealerTransitionType::SlideRight,
+    );
+    revealer.set_transition_duration(230);
+    revealer.set_halign(gtk::Align::Start);
+    revealer.set_valign(gtk::Align::Fill);
+    revealer.set_child(Some(&panel));
+
+    window.set_child(Some(&revealer));
+
+    let apps = Rc::new(load_apps());
+
+    let filtered_apps = Rc::new(
+        RefCell::new(Vec::<gio_unix::DesktopAppInfo>::new()),
+    );
+
+    populate_list(
+        &list,
+        &apps,
+        &filtered_apps,
+        "",
+    );
+
+    // Live search.
+    {
+        let apps = apps.clone();
+        let list = list.clone();
+        let filtered_apps = filtered_apps.clone();
+
+        input.connect_search_changed(move |entry| {
+            populate_list(
+                &list,
+                &apps,
+                &filtered_apps,
+                entry.text().as_str(),
+            );
+        });
+    }
+
+    // Launch on row activation.
+    {
+        let window = window.clone();
+        let filtered_apps = filtered_apps.clone();
+
+        list.connect_row_activated(move |list, _row| {
+            if launch_selected(list, &filtered_apps) {
+                window.close();
+            }
+        });
+    }
+
+    // Keyboard navigation and shortcuts.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    {
+        let list = list.clone();
+        let window = window.clone();
+        let filtered_apps = filtered_apps.clone();
+
+        keys.connect_key_pressed(move |_, key, _, _| {
+            match key {
+                gdk::Key::Escape => {
+                    window.close();
+                    glib::Propagation::Stop
+                }
+
+                gdk::Key::Down => {
+                    let count = filtered_apps.borrow().len() as i32;
+
+                    if count > 0 {
+                        let current = list
+                            .selected_row()
+                            .map(|row| row.index())
+                            .unwrap_or(-1);
+
+                        let next = (current + 1).min(count - 1);
+
+                        if let Some(row) = list.row_at_index(next) {
+                            list.select_row(Some(&row));
+                        }
+                    }
+
+                    glib::Propagation::Stop
+                }
+
+                gdk::Key::Up => {
+                    let count = filtered_apps.borrow().len() as i32;
+
+                    if count > 0 {
+                        let current = list
+                            .selected_row()
+                            .map(|row| row.index())
+                            .unwrap_or(0);
+
+                        let previous = (current - 1).max(0);
+
+                        if let Some(row) = list.row_at_index(previous) {
+                            list.select_row(Some(&row));
+                        }
+                    }
+
+                    glib::Propagation::Stop
+                }
+
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    if launch_selected(&list, &filtered_apps) {
+                        window.close();
+                    }
+
+                    glib::Propagation::Stop
+                }
+
+                _ => glib::Propagation::Proceed,
+            }
+        });
+    }
+
+    window.add_controller(keys);
+
+    // Reload Muon's generated palette while Tau is open.
+    {
+        let css_provider = css_provider.clone();
+
+        glib::timeout_add_seconds_local(1, move || {
+            let colors = colors_css();
+
+            if colors != loaded_colors {
+                loaded_colors = colors.clone();
+                style(&colors, &css_provider);
+            }
+
+            glib::ControlFlow::Continue
+        });
+    }
+
+    window.present();
+    revealer.set_reveal_child(true);
+    input.grab_focus();
+}
