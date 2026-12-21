@@ -1,11 +1,9 @@
-
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::RefCell,
     collections::HashSet,
     fs,
-    path::Path,
     rc::Rc,
 };
 
@@ -13,10 +11,10 @@ const TOP_H: i32 = 32;
 const LEFT_RAIL_WIDTH: i32 = 42;
 const PANEL_WIDTH_PERCENT: f64 = 0.20;
 
-const DEFAULT_COLORS: &str = "@define-color window_bg_color #131314;\n\
-@define-color window_fg_color #e4e2e3;\n\
-@define-color accent_color #b9c8db;\n\
-@define-color secondary_color #f9e2af;\n\
+const DEFAULT_COLORS: &str = "@define-color window_bg_color #131314;\n
+@define-color window_fg_color #e4e2e3;\n
+@define-color accent_color #b9c8db;\n
+@define-color secondary_color #f9e2af;\n
 @define-color tertiary_color #bbe8c1;";
 
 #[derive(Clone)]
@@ -26,8 +24,15 @@ struct AppEntry {
 }
 
 fn colors_css() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    fs::read_to_string(format!("{home}/.config/sol/colors.css"))
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+
+    config_home
+        .map(|path| fs::read_to_string(path.join("sol/colors.css")).unwrap_or_default())
         .unwrap_or_default()
 }
 
@@ -166,14 +171,26 @@ fn load_apps() -> Vec<AppEntry> {
     let mut apps = Vec::new();
     let mut seen_files = HashSet::new();
 
-    let mut directories = vec![
-        "/usr/share/applications".to_string(),
-        "/usr/local/share/applications".to_string(),
-    ];
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".local/share"))
+        });
 
-    if let Ok(home) = std::env::var("HOME") {
-        directories.push(format!("{home}/.local/share/applications"));
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+
+    let mut directories = Vec::new();
+
+    if let Some(path) = data_home {
+        directories.push(path.join("applications"));
     }
+
+    directories.extend(
+        std::env::split_paths(&data_dirs)
+            .map(|path| path.join("applications")),
+    );
 
     for directory in directories {
         let Ok(entries) = fs::read_dir(directory) else {
@@ -222,7 +239,7 @@ fn load_apps() -> Vec<AppEntry> {
             }
 
             let Some(desktop) =
-                gio_unix::DesktopAppInfo::from_filename(Path::new(path_string))
+                gio_unix::DesktopAppInfo::from_filename(&path)
             else {
                 continue;
             };
@@ -360,11 +377,6 @@ fn main() {
 }
 
 fn build(application: &gtk::Application) {
-    if let Some(display) = gdk::Display::default() {
-        let icon_theme = gtk::IconTheme::for_display(&display);
-        icon_theme.add_search_path("/sol/tau/src/icons");
-    }
-
     let css_provider = gtk::CssProvider::new();
     let mut loaded_colors = colors_css();
 
