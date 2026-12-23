@@ -1,10 +1,11 @@
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     fs,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 const TOP_H: i32 = 32;
@@ -358,12 +359,84 @@ fn configure_layer(
     window.set_anchor(Edge::Left, true);
     window.set_anchor(Edge::Right, false);
 
-    // Keep Tau below Muon's bar and to the right of its left rail.
     window.set_margin(Edge::Top, TOP_H);
     window.set_margin(Edge::Left, LEFT_RAIL_WIDTH);
 
     window.set_size_request(panel_width, -1);
     window.set_exclusive_zone(-1);
+}
+
+fn animate_to(
+    fixed: gtk::Fixed,
+    panel: gtk::Box,
+    window: Option<gtk::ApplicationWindow>,
+    position: Rc<Cell<f64>>,
+    generation: Rc<Cell<u64>>,
+    target: f64,
+) {
+    let animation_id = generation.get() + 1;
+    generation.set(animation_id);
+
+    let start = position.get();
+    let distance = target - start;
+    let began = Instant::now();
+
+    glib::timeout_add_local(Duration::from_millis(8), move || {
+        if generation.get() != animation_id {
+            return glib::ControlFlow::Break;
+        }
+
+        let progress = (began.elapsed().as_secs_f64() / 0.3).min(1.0);
+
+        // Exponential ease-out.
+        let eased = if progress >= 1.0 {
+            1.0
+        } else {
+            1.0 - 2.0_f64.powf(-10.0 * progress)
+        };
+
+        let x = if progress >= 1.0 {
+            target
+        } else {
+            start + distance * eased
+        };
+
+        position.set(x);
+        fixed.move_(&panel, x, 0.0);
+
+        if progress >= 1.0 {
+            if let Some(window) = &window {
+                window.close();
+            }
+
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+fn close_animated(
+    fixed: &gtk::Fixed,
+    panel: &gtk::Box,
+    window: &gtk::ApplicationWindow,
+    position: &Rc<Cell<f64>>,
+    generation: &Rc<Cell<u64>>,
+    closing: &Rc<Cell<bool>>,
+    panel_width: i32,
+) {
+    if closing.replace(true) {
+        return;
+    }
+
+    animate_to(
+        fixed.clone(),
+        panel.clone(),
+        Some(window.clone()),
+        position.clone(),
+        generation.clone(),
+        -(panel_width as f64),
+    );
 }
 
 fn main() {
@@ -438,16 +511,19 @@ fn build(application: &gtk::Application) {
     scroller.set_child(Some(&list));
     panel.append(&scroller);
 
-    let revealer = gtk::Revealer::new();
-    revealer.set_transition_type(
-        gtk::RevealerTransitionType::SlideRight,
-    );
-    revealer.set_transition_duration(230);
-    revealer.set_halign(gtk::Align::Start);
-    revealer.set_valign(gtk::Align::Fill);
-    revealer.set_child(Some(&panel));
+    let fixed = gtk::Fixed::new();
+    fixed.set_size_request(panel_width, screen_height - TOP_H);
 
-    window.set_child(Some(&revealer));
+    panel.set_size_request(panel_width, screen_height - TOP_H);
+
+    // Start completely outside the left edge.
+    fixed.put(&panel, -(panel_width as f64), 0.0);
+
+    window.set_child(Some(&fixed));
+
+    let position = Rc::new(Cell::new(-(panel_width as f64)));
+    let generation = Rc::new(Cell::new(0_u64));
+    let closing = Rc::new(Cell::new(false));
 
     let apps = Rc::new(load_apps());
 
@@ -481,11 +557,24 @@ fn build(application: &gtk::Application) {
     // Launch on row activation.
     {
         let window = window.clone();
+        let fixed = fixed.clone();
+        let panel = panel.clone();
+        let position = position.clone();
+        let generation = generation.clone();
+        let closing = closing.clone();
         let filtered_apps = filtered_apps.clone();
 
         list.connect_row_activated(move |list, _row| {
             if launch_selected(list, &filtered_apps) {
-                window.close();
+                close_animated(
+                    &fixed,
+                    &panel,
+                    &window,
+                    &position,
+                    &generation,
+                    &closing,
+                    panel_width,
+                );
             }
         });
     }
@@ -497,12 +586,26 @@ fn build(application: &gtk::Application) {
     {
         let list = list.clone();
         let window = window.clone();
+        let fixed = fixed.clone();
+        let panel = panel.clone();
+        let position = position.clone();
+        let generation = generation.clone();
+        let closing = closing.clone();
         let filtered_apps = filtered_apps.clone();
 
         keys.connect_key_pressed(move |_, key, _, _| {
             match key {
                 gdk::Key::Escape => {
-                    window.close();
+                    close_animated(
+                        &fixed,
+                        &panel,
+                        &window,
+                        &position,
+                        &generation,
+                        &closing,
+                        panel_width,
+                    );
+
                     glib::Propagation::Stop
                 }
 
@@ -546,7 +649,15 @@ fn build(application: &gtk::Application) {
 
                 gdk::Key::Return | gdk::Key::KP_Enter => {
                     if launch_selected(&list, &filtered_apps) {
-                        window.close();
+                        close_animated(
+                            &fixed,
+                            &panel,
+                            &window,
+                            &position,
+                            &generation,
+                            &closing,
+                            panel_width,
+                        );
                     }
 
                     glib::Propagation::Stop
@@ -576,6 +687,16 @@ fn build(application: &gtk::Application) {
     }
 
     window.present();
-    revealer.set_reveal_child(true);
+
+    // Slide in from the left.
+    animate_to(
+        fixed.clone(),
+        panel.clone(),
+        None,
+        position.clone(),
+        generation.clone(),
+        0.0,
+    );
+
     input.grab_focus();
 }
