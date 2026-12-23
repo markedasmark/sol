@@ -1,11 +1,13 @@
+
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     fs,
+    path::PathBuf,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const TOP_H: i32 = 32;
@@ -21,19 +23,23 @@ const DEFAULT_COLORS: &str = "@define-color window_bg_color #131314;\n
 #[derive(Clone)]
 struct AppEntry {
     name: String,
+    name_lower: String,
     desktop: gio_unix::DesktopAppInfo,
 }
 
-fn colors_css() -> String {
+fn colors_css_path() -> Option<PathBuf> {
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".config"))
-        });
+                .map(|home| PathBuf::from(home).join(".config"))
+        })?;
 
-    config_home
-        .map(|path| fs::read_to_string(path.join("sol/colors.css")).unwrap_or_default())
+    Some(config_home.join("sol/colors.css"))
+}
+
+fn colors_css(path: Option<&PathBuf>) -> String {
+    path.and_then(|p| fs::read_to_string(p).ok())
         .unwrap_or_default()
 }
 
@@ -50,17 +56,23 @@ fn screen_geometry() -> Option<(i32, i32)> {
 }
 
 fn style(user_colors: &str, provider: &gtk::CssProvider) {
-    let mut css = String::new();
+    let custom_names: HashSet<&str> = user_colors
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            let rest = trimmed.strip_prefix("@define-color ")?;
+            rest.split_whitespace().next()
+        })
+        .collect();
+
+    let mut css = String::with_capacity(DEFAULT_COLORS.len() + user_colors.len() + 1400);
 
     for definition in DEFAULT_COLORS.lines() {
         let Some(name) = definition.split_whitespace().nth(1) else {
             continue;
         };
 
-        if !user_colors.lines().any(|line| {
-            line.trim_start()
-                .starts_with(&format!("@define-color {name} "))
-        }) {
+        if !custom_names.contains(name) {
             css.push_str(definition);
             css.push('\n');
         }
@@ -173,10 +185,10 @@ fn load_apps() -> Vec<AppEntry> {
     let mut seen_files = HashSet::new();
 
     let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".local/share"))
+                .map(|home| PathBuf::from(home).join(".local/share"))
         });
 
     let data_dirs = std::env::var_os("XDG_DATA_DIRS")
@@ -205,43 +217,11 @@ fn load_apps() -> Vec<AppEntry> {
                 continue;
             }
 
-            let Some(path_string) = path.to_str() else {
-                continue;
-            };
-
-            if !seen_files.insert(path_string.to_string()) {
+            if !seen_files.insert(path.clone()) {
                 continue;
             }
 
-            let Ok(contents) = fs::read_to_string(&path) else {
-                continue;
-            };
-
-            let mut in_desktop_entry = false;
-            let mut hidden = false;
-
-            for line in contents.lines() {
-                if line.starts_with('[') {
-                    in_desktop_entry = line.trim() == "[Desktop Entry]";
-                    continue;
-                }
-
-                if in_desktop_entry
-                    && (line.trim() == "Hidden=true"
-                        || line.trim() == "NoDisplay=true")
-                {
-                    hidden = true;
-                    break;
-                }
-            }
-
-            if hidden {
-                continue;
-            }
-
-            let Some(desktop) =
-                gio_unix::DesktopAppInfo::from_filename(&path)
-            else {
+            let Some(desktop) = gio_unix::DesktopAppInfo::from_filename(&path) else {
                 continue;
             };
 
@@ -250,47 +230,27 @@ fn load_apps() -> Vec<AppEntry> {
             }
 
             let name = desktop.name().to_string();
-
-            if !name.is_empty() {
-                apps.push(AppEntry { name, desktop });
+            if name.is_empty() {
+                continue;
             }
+
+            let name_lower = name.to_lowercase();
+            apps.push(AppEntry {
+                name,
+                name_lower,
+                desktop,
+            });
         }
     }
 
-    apps.sort_by(|a, b| {
-        a.name.to_lowercase().cmp(&b.name.to_lowercase())
-    });
-
+    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     apps
 }
 
-fn clear_list(list: &gtk::ListBox) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-}
+fn build_rows(list: &gtk::ListBox, apps: &[AppEntry]) -> Vec<gtk::ListBoxRow> {
+    let mut rows = Vec::with_capacity(apps.len());
 
-fn populate_list(
-    list: &gtk::ListBox,
-    apps: &[AppEntry],
-    filtered_apps: &RefCell<Vec<gio_unix::DesktopAppInfo>>,
-    query: &str,
-) {
-    clear_list(list);
-
-    let query = query.trim().to_lowercase();
-
-    let matches: Vec<&AppEntry> = apps
-        .iter()
-        .filter(|app| app.name.to_lowercase().contains(&query))
-        .collect();
-
-    *filtered_apps.borrow_mut() = matches
-        .iter()
-        .map(|app| app.desktop.clone())
-        .collect();
-
-    for app in matches {
+    for app in apps {
         let row = gtk::ListBoxRow::new();
         row.set_widget_name("entry");
 
@@ -315,37 +275,114 @@ fn populate_list(
 
         row.set_child(Some(&content));
         list.append(&row);
+        rows.push(row);
     }
 
-    if let Some(first) = list.row_at_index(0) {
-        list.select_row(Some(&first));
+    rows
+}
+
+fn filter_list(
+    list: &gtk::ListBox,
+    rows: &[gtk::ListBoxRow],
+    apps: &[AppEntry],
+    query: &str,
+) {
+    let trimmed = query.trim();
+    let mut first_visible: Option<&gtk::ListBoxRow> = None;
+
+    if trimmed.is_empty() {
+        for row in rows {
+            row.set_visible(true);
+            if first_visible.is_none() {
+                first_visible = Some(row);
+            }
+        }
+    } else {
+        let needle = trimmed.to_lowercase();
+        for (row, app) in rows.iter().zip(apps.iter()) {
+            let matched = app.name_lower.contains(&needle);
+            row.set_visible(matched);
+            if matched && first_visible.is_none() {
+                first_visible = Some(row);
+            }
+        }
+    }
+
+    list.select_row(first_visible);
+}
+
+fn move_selection(list: &gtk::ListBox, rows: &[gtk::ListBoxRow], step: i32) {
+    if rows.is_empty() {
+        return;
+    }
+
+    let selected_idx = list
+        .selected_row()
+        .filter(|row| row.is_visible())
+        .map(|row| row.index())
+        .filter(|&idx| idx >= 0 && (idx as usize) < rows.len());
+
+    match selected_idx {
+        Some(start_idx) if step > 0 => {
+            for idx in ((start_idx as usize) + 1)..rows.len() {
+                if rows[idx].is_visible() {
+                    list.select_row(Some(&rows[idx]));
+                    return;
+                }
+            }
+        }
+        Some(start_idx) if step < 0 => {
+            for idx in (0..(start_idx as usize)).rev() {
+                if rows[idx].is_visible() {
+                    list.select_row(Some(&rows[idx]));
+                    return;
+                }
+            }
+        }
+        None if step > 0 => {
+            for row in rows {
+                if row.is_visible() {
+                    list.select_row(Some(row));
+                    return;
+                }
+            }
+        }
+        None if step < 0 => {
+            for row in rows.iter().rev() {
+                if row.is_visible() {
+                    list.select_row(Some(row));
+                    return;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-fn launch_selected(
-    list: &gtk::ListBox,
-    filtered_apps: &RefCell<Vec<gio_unix::DesktopAppInfo>>,
-) -> bool {
+fn launch_selected(list: &gtk::ListBox, apps: &[AppEntry]) -> bool {
     let Some(row) = list.selected_row() else {
         return false;
     };
 
-    let index = row.index() as usize;
-    let apps = filtered_apps.borrow();
+    if !row.is_visible() {
+        return false;
+    }
 
-    let Some(desktop) = apps.get(index) else {
+    let index = row.index();
+    if index < 0 {
+        return false;
+    }
+
+    let Some(app) = apps.get(index as usize) else {
         return false;
     };
 
-    desktop
+    app.desktop
         .launch(&[], None::<&gio::AppLaunchContext>)
         .is_ok()
 }
 
-fn configure_layer(
-    window: &gtk::ApplicationWindow,
-    panel_width: i32,
-) {
+fn configure_layer(window: &gtk::ApplicationWindow, panel_width: i32) {
     window.set_title(Some("tau"));
     window.set_decorated(false);
     window.set_resizable(false);
@@ -380,8 +417,10 @@ fn animate_to(
     let start = position.get();
     let distance = target - start;
     let began = Instant::now();
+    let last_x = Cell::new(start);
+    let animated_panel = panel.clone();
 
-    glib::timeout_add_local(Duration::from_millis(8), move || {
+    panel.add_tick_callback(move |_, _| {
         if generation.get() != animation_id {
             return glib::ControlFlow::Break;
         }
@@ -401,8 +440,11 @@ fn animate_to(
             start + distance * eased
         };
 
-        position.set(x);
-        fixed.move_(&panel, x, 0.0);
+        if (x - last_x.get()).abs() >= 0.05 || progress >= 1.0 {
+            last_x.set(x);
+            position.set(x);
+            fixed.move_(&animated_panel, x, 0.0);
+        }
 
         if progress >= 1.0 {
             if let Some(window) = &window {
@@ -442,7 +484,7 @@ fn close_animated(
 fn main() {
     let application = gtk::Application::new(
         Some("org.sol.tau"),
-        gio::ApplicationFlags::empty(), 
+        gio::ApplicationFlags::empty(),
     );
 
     application.connect_activate(build);
@@ -453,10 +495,12 @@ fn build(application: &gtk::Application) {
     if !application.windows().is_empty() {
         return;
     }
-    let css_provider = gtk::CssProvider::new();
-    let mut loaded_colors = colors_css();
 
-    style(&loaded_colors, &css_provider);
+    let css_path = colors_css_path();
+    let css_provider = gtk::CssProvider::new();
+    let loaded_colors = Rc::new(RefCell::new(colors_css(css_path.as_ref())));
+
+    style(&loaded_colors.borrow(), &css_provider);
 
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
@@ -475,21 +519,14 @@ fn build(application: &gtk::Application) {
     let window = gtk::ApplicationWindow::new(application);
     configure_layer(&window, panel_width);
 
-    window.set_default_size(
-        panel_width,
-        screen_height - TOP_H,
-    );
+    window.set_default_size(panel_width, screen_height - TOP_H);
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.add_css_class("tau-panel");
-    panel.set_size_request(panel_width, -1);
+    panel.set_size_request(panel_width, screen_height - TOP_H);
     panel.set_vexpand(true);
 
-    let search_row = gtk::Box::new(
-        gtk::Orientation::Horizontal,
-        6,
-    );
-
+    let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     search_row.add_css_class("tau-search-row");
 
     let input = gtk::SearchEntry::new();
@@ -501,10 +538,7 @@ fn build(application: &gtk::Application) {
     panel.append(&search_row);
 
     let scroller = gtk::ScrolledWindow::new();
-    scroller.set_policy(
-        gtk::PolicyType::Never,
-        gtk::PolicyType::Automatic,
-    );
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroller.set_vexpand(true);
 
     let list = gtk::ListBox::new();
@@ -517,8 +551,6 @@ fn build(application: &gtk::Application) {
     let fixed = gtk::Fixed::new();
     fixed.set_size_request(panel_width, screen_height - TOP_H);
 
-    panel.set_size_request(panel_width, screen_height - TOP_H);
-
     // Start completely outside the left edge.
     fixed.put(&panel, -(panel_width as f64), 0.0);
 
@@ -529,31 +561,18 @@ fn build(application: &gtk::Application) {
     let closing = Rc::new(Cell::new(false));
 
     let apps = Rc::new(load_apps());
+    let rows = Rc::new(build_rows(&list, &apps));
 
-    let filtered_apps = Rc::new(
-        RefCell::new(Vec::<gio_unix::DesktopAppInfo>::new()),
-    );
-
-    populate_list(
-        &list,
-        &apps,
-        &filtered_apps,
-        "",
-    );
+    filter_list(&list, &rows, &apps, "");
 
     // Live search.
     {
         let apps = apps.clone();
+        let rows = rows.clone();
         let list = list.clone();
-        let filtered_apps = filtered_apps.clone();
 
         input.connect_search_changed(move |entry| {
-            populate_list(
-                &list,
-                &apps,
-                &filtered_apps,
-                entry.text().as_str(),
-            );
+            filter_list(&list, &rows, &apps, entry.text().as_str());
         });
     }
 
@@ -565,10 +584,10 @@ fn build(application: &gtk::Application) {
         let position = position.clone();
         let generation = generation.clone();
         let closing = closing.clone();
-        let filtered_apps = filtered_apps.clone();
+        let apps = apps.clone();
 
         list.connect_row_activated(move |list, _row| {
-            if launch_selected(list, &filtered_apps) {
+            if launch_selected(list, &apps) {
                 close_animated(
                     &fixed,
                     &panel,
@@ -588,17 +607,42 @@ fn build(application: &gtk::Application) {
 
     {
         let list = list.clone();
+        let rows = rows.clone();
+        let apps = apps.clone();
         let window = window.clone();
         let fixed = fixed.clone();
         let panel = panel.clone();
         let position = position.clone();
         let generation = generation.clone();
         let closing = closing.clone();
-        let filtered_apps = filtered_apps.clone();
 
-        keys.connect_key_pressed(move |_, key, _, _| {
-            match key {
-                gdk::Key::Escape => {
+        keys.connect_key_pressed(move |_, key, _, _| match key {
+            gdk::Key::Escape => {
+                close_animated(
+                    &fixed,
+                    &panel,
+                    &window,
+                    &position,
+                    &generation,
+                    &closing,
+                    panel_width,
+                );
+
+                glib::Propagation::Stop
+            }
+
+            gdk::Key::Down => {
+                move_selection(&list, &rows, 1);
+                glib::Propagation::Stop
+            }
+
+            gdk::Key::Up => {
+                move_selection(&list, &rows, -1);
+                glib::Propagation::Stop
+            }
+
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                if launch_selected(&list, &apps) {
                     close_animated(
                         &fixed,
                         &panel,
@@ -608,85 +652,49 @@ fn build(application: &gtk::Application) {
                         &closing,
                         panel_width,
                     );
-
-                    glib::Propagation::Stop
                 }
 
-                gdk::Key::Down => {
-                    let count = filtered_apps.borrow().len() as i32;
-
-                    if count > 0 {
-                        let current = list
-                            .selected_row()
-                            .map(|row| row.index())
-                            .unwrap_or(-1);
-
-                        let next = (current + 1).min(count - 1);
-
-                        if let Some(row) = list.row_at_index(next) {
-                            list.select_row(Some(&row));
-                        }
-                    }
-
-                    glib::Propagation::Stop
-                }
-
-                gdk::Key::Up => {
-                    let count = filtered_apps.borrow().len() as i32;
-
-                    if count > 0 {
-                        let current = list
-                            .selected_row()
-                            .map(|row| row.index())
-                            .unwrap_or(0);
-
-                        let previous = (current - 1).max(0);
-
-                        if let Some(row) = list.row_at_index(previous) {
-                            list.select_row(Some(&row));
-                        }
-                    }
-
-                    glib::Propagation::Stop
-                }
-
-                gdk::Key::Return | gdk::Key::KP_Enter => {
-                    if launch_selected(&list, &filtered_apps) {
-                        close_animated(
-                            &fixed,
-                            &panel,
-                            &window,
-                            &position,
-                            &generation,
-                            &closing,
-                            panel_width,
-                        );
-                    }
-
-                    glib::Propagation::Stop
-                }
-
-                _ => glib::Propagation::Proceed,
+                glib::Propagation::Stop
             }
+
+            _ => glib::Propagation::Proceed,
         });
     }
 
     window.add_controller(keys);
 
-    // Reload Muon's generated palette while Tau is open.
-    {
-        let css_provider = css_provider.clone();
+    // Reload Muon's generated palette when colors.css changes.
+    if let Some(path) = css_path.clone() {
+        let file = gio::File::for_path(&path);
+        if let Ok(monitor) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+            let monitor = Rc::new(monitor);
+            let css_provider = css_provider.clone();
+            let loaded_colors = loaded_colors.clone();
+            let css_path = css_path.clone();
 
-        glib::timeout_add_seconds_local(1, move || {
-            let colors = colors_css();
+            monitor.connect_changed(move |_, _, _, event| {
+                if matches!(
+                    event,
+                    gio::FileMonitorEvent::Changed
+                        | gio::FileMonitorEvent::Created
+                        | gio::FileMonitorEvent::ChangesDoneHint
+                        | gio::FileMonitorEvent::Deleted
+                ) {
+                    let next_colors = colors_css(css_path.as_ref());
+                    let mut current = loaded_colors.borrow_mut();
+                    if *current != next_colors {
+                        *current = next_colors.clone();
+                        style(&next_colors, &css_provider);
+                    }
+                }
+            });
 
-            if colors != loaded_colors {
-                loaded_colors = colors.clone();
-                style(&colors, &css_provider);
-            }
-
-            glib::ControlFlow::Continue
-        });
+            // Keep monitor alive for the lifetime of the window.
+            let monitor_holder = Rc::new(RefCell::new(Some(monitor)));
+            window.connect_destroy(move |_| {
+                monitor_holder.borrow_mut().take();
+            });
+        }
     }
 
     window.present();
