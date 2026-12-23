@@ -442,7 +442,7 @@ fn close_animated(
 fn main() {
     let application = gtk::Application::new(
         Some("org.sol.tau"),
-        gio::ApplicationFlags::NON_UNIQUE,
+        gio::ApplicationFlags::empty(), 
     );
 
     application.connect_activate(build);
@@ -450,6 +450,9 @@ fn main() {
 }
 
 fn build(application: &gtk::Application) {
+    if !application.windows().is_empty() {
+        return;
+    }
     let css_provider = gtk::CssProvider::new();
     let mut loaded_colors = colors_css();
 
