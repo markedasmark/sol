@@ -67,6 +67,18 @@ popover { background: @window_bg_color; border: none; box-shadow: none; }
 .tray-menu-close { min-width: 28px; min-height: 28px; padding: 0; }
 ";
 
+#[derive(Clone)]
+struct WindowEntry {
+    id: i64,
+    title: String,
+    app_id: String,
+    workspace_id: Option<i64>,
+    focused: bool,
+    maximized: bool,
+    fullscreen: bool,
+    layout_pos: Option<(usize, usize)>,
+}
+
 fn spawn_detached(program: &str, args: &[&str]) {
     let _ = Command::new(program)
         .args(args)
@@ -113,6 +125,13 @@ fn niri_json(what: &str) -> Value {
         return Value::Null;
     }
     serde_json::from_str(&raw).unwrap_or(Value::Null)
+}
+
+fn layout_pos_in_scrolling(item: &Value) -> Option<(usize, usize)> {
+    let arr = item["layout"]["pos_in_scrolling_layout"].as_array()?;
+    let col = arr.first()?.as_u64()? as usize;
+    let row = arr.get(1)?.as_u64()? as usize;
+    Some((col, row))
 }
 
 fn is_fullscreen_window(
@@ -655,7 +674,7 @@ fn build(app: &gtk::Application) {
         let tasks = tasks.clone();
         let mut icons = AppIcons::new();
         let mut ws: Vec<(i64, i64, bool, String)> = Vec::new();
-        let mut win: Vec<(i64, String, String, Option<i64>, bool, bool, bool)> = Vec::new();
+        let mut win: Vec<WindowEntry> = Vec::new();
         let mut cached_outputs = Value::Null;
         let task_items: Rc<RefCell<HashMap<i64, gtk::Box>>> = Rc::new(RefCell::new(HashMap::new()));
         let ws_buttons: Rc<RefCell<HashMap<i64, gtk::Button>>> = Rc::new(RefCell::new(HashMap::new()));
@@ -691,15 +710,16 @@ fn build(app: &gtk::Application) {
                         if let (Some(id), Some(title)) =
                             (item["id"].as_i64(), item["title"].as_str())
                         {
-                            win.push((
+                            win.push(WindowEntry {
                                 id,
-                                title.to_string(),
-                                item["app_id"].as_str().unwrap_or("").to_string(),
-                                item["workspace_id"].as_i64(),
-                                item["is_focused"].as_bool().unwrap_or(false),
-                                false,
-                                is_fullscreen_window(item, &ws, &cached_outputs),
-                            ));
+                                title: title.to_string(),
+                                app_id: item["app_id"].as_str().unwrap_or("").to_string(),
+                                workspace_id: item["workspace_id"].as_i64(),
+                                focused: item["is_focused"].as_bool().unwrap_or(false),
+                                maximized: false,
+                                fullscreen: is_fullscreen_window(item, &ws, &cached_outputs),
+                                layout_pos: layout_pos_in_scrolling(item),
+                            });
                         }
                     }
                 }
@@ -707,18 +727,10 @@ fn build(app: &gtk::Application) {
 
             let mut existing_ws: Vec<_> = ws
                 .iter()
-                .filter(|x| win.iter().any(|w| w.3 == Some(x.0)))
+                .filter(|x| win.iter().any(|w| w.workspace_id == Some(x.0)))
                 .cloned()
                 .collect();
             existing_ws.sort_by_key(|x| x.1);
-
-            let next_empty_idx = existing_ws
-                .iter()
-                .map(|x| x.1)
-                .chain(ws.iter().map(|x| x.1))
-                .max()
-                .unwrap_or(0)
-                + 1;
 
             let mut ws_map = ws_buttons.borrow_mut();
             let active_ws_ids: HashSet<i64> = existing_ws.iter().map(|x| x.0).collect();
@@ -778,23 +790,27 @@ fn build(app: &gtk::Application) {
                 let b = icon_button("heart_plus", "workspace-new");
                 b.set_size_request(RAIL_W, 36);
                 b.set_tooltip_text(Some("New workspace"));
+                b.connect_clicked(|_| {
+                    spawn_detached("niri", &["msg", "action", "focus-workspace-down"]);
+                });
                 wsbox.append(&b);
                 b
             });
-            // Re-attach handler with updated next_empty_idx or keep clean
             wsbox.reorder_child_after(&new_ws_btn, wsbox.last_child().as_ref());
-            let _ = next_empty_idx;
 
             let active_ws_id = ws.iter().find(|x| x.2).map(|x| x.0);
             let mut shown: Vec<_> = win
                 .iter()
-                .filter(|w| active_ws_id.is_some_and(|ws_id| w.3 == Some(ws_id)))
+                .filter(|w| active_ws_id.is_some_and(|ws_id| w.workspace_id == Some(ws_id)))
                 .cloned()
                 .collect();
-            shown.sort_by_key(|w| w.0);
+            shown.sort_by_key(|w| {
+                let (col, row) = w.layout_pos.unwrap_or((usize::MAX, usize::MAX));
+                (col, row, w.id)
+            });
             let shown: Vec<_> = shown.into_iter().take(12).collect();
 
-            let shown_ids: HashSet<i64> = shown.iter().map(|w| w.0).collect();
+            let shown_ids: HashSet<i64> = shown.iter().map(|w| w.id).collect();
             let mut items_map = task_items.borrow_mut();
 
             let gone_ids: Vec<i64> = items_map
@@ -808,7 +824,17 @@ fn build(app: &gtk::Application) {
                 }
             }
 
-            for (id, title, app_id, _workspace_id, focused, maximized, fullscreen) in shown {
+            for w in shown {
+                let WindowEntry {
+                    id,
+                    title,
+                    app_id,
+                    workspace_id: _,
+                    focused,
+                    maximized,
+                    fullscreen,
+                    layout_pos: _,
+                } = w;
                 let display_title = format_window_title(&title);
 
                 let item_box = if let Some(existing_box) = items_map.get(&id) {
